@@ -1,0 +1,10 @@
+# clone du code officiel : c'est un autre dépôt git, à ne pas pousser
+refs/
+# checkpoints et logs d'entraînement (lourds)
+runs/
+*.pt
+# jeux de données
+*.npz
+__pycache__/
+.pytest_cache/
+.DS_Store

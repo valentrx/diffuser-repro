@@ -1,0 +1,52 @@
+# Version réduite pour entraîner sur MacBook Air (MPS, 16 Go).
+# Les valeurs qui ne sont pas marquées « choix Mac » sont celles de default.yaml.
+# Écrire les flottants avec un point (4.0e-5) : PyYAML lit « 4e-5 » comme du texte.
+
+run:
+  seed: 0          # choix projet (comme default.yaml)
+  device: null     # choix projet : null = automatique (cuda > mps > cpu)
+
+data:
+  normalizer: gaussian       # code officiel config/locomotion.py:37 (voir default.yaml)
+  use_padding: false         # choix projet (voir default.yaml)
+
+model:
+  horizon: 32               # Annexe C.4 ; 32 % 2^2 = 0
+  dim: 32                   # code officiel diffuser/models/temporal.py:56
+  dim_mults: [1, 2, 4]      # choix Mac : 3 niveaux au lieu de 4 (code officiel config/locomotion.py:31)
+  kernel_size: 5            # code officiel diffuser/models/temporal.py:20
+  n_groups: 8               # code officiel diffuser/models/helpers.py:51
+
+diffusion:
+  n_diffusion_steps: 20     # Annexe C.6
+  predict_epsilon: true     # §3.1 (ÉCART article/code : voir default.yaml)
+  action_weight: 10.0       # code officiel config/locomotion.py:27 (ÉCART article/code : voir default.yaml)
+  goal_conditioning: false  # locomotion (voir default.yaml)
+  clip_denoised: false      # code officiel config/locomotion.py:39
+  reverse_variance: beta_tilde  # code officiel diffusion.py:77-83 (ÉCART article/code : voir default.yaml)
+
+training:
+  learning_rate: 4.0e-5     # Annexe C.2
+  batch_size: 32            # Annexe C.2
+  n_train_steps: 20000      # choix Mac (Annexe C.2 : 500k)
+  ema_decay: 0.995          # code officiel config/locomotion.py:55
+  ema_start_step: 2000      # code officiel diffuser/utils/training.py:45
+  ema_update_every: 10      # code officiel diffuser/utils/training.py:46
+  log_every: 100            # code officiel diffuser/utils/training.py:47 (log_freq)
+  save_every: 5000          # choix Mac (code officiel : 20000)
+
+value:
+  discount: 0.997           # Annexe C.8
+  termination_penalty: -100.0  # code officiel config/locomotion.py:76 (ÉCART article/code)
+  learning_rate: 2.0e-4     # code officiel config/locomotion.py:96
+  batch_size: 32            # code officiel config/locomotion.py:95
+  n_train_steps: 20000      # choix Mac (code officiel : 200000)
+
+guidance:
+  scale: 0.1                # Annexe C.7
+  n_guide_steps: 1          # Algorithme 1 (code : 2, voir default.yaml)
+  t_stopgrad: 0             # Algorithme 1 (code : 2, voir default.yaml)
+
+planning:
+  mode: receding            # Algorithme 1
+  batch_size: 64            # code officiel config/locomotion.py:113

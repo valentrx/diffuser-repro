@@ -1,0 +1,73 @@
+# Valeurs de l'article (tâches de locomotion, Annexe C).
+# « Annexe C.k » renvoie au point k de la liste de l'Annexe C.
+# Code officiel = refs/diffuser au commit 7ea4228 (fichier:ligne).
+# Écrire les flottants avec un point (4.0e-5) : PyYAML lit « 4e-5 » comme du texte.
+
+run:
+  seed: 0          # choix projet : le code officiel utilise seed=None (config/locomotion.py:63)
+  device: null     # choix projet : null = automatique (cuda > mps > cpu)
+
+data:
+  # L'article ne précise pas la normalisation. ÉCART article/code :
+  normalizer: gaussian       # code officiel config/locomotion.py:37 (Maze2D : limits, branche maze2d)
+  # ÉCART article/code : le code officiel complète les fenêtres en fin d'épisode
+  # avec des zéros (use_padding: True, config/locomotion.py:40). On ne garde que
+  # des fenêtres réelles ; les épisodes plus courts que H sont ignorés.
+  use_padding: false
+
+model:
+  horizon: 32      # Annexe C.4 (H = 32 en locomotion)
+  # ÉCART article/code : dim et dim_mults ne sont pas donnés dans l'article.
+  dim: 32                    # code officiel diffuser/models/temporal.py:56 (non surchargé par scripts/train.py)
+  dim_mults: [1, 2, 4, 8]    # code officiel config/locomotion.py:31 ; 32 % 2^3 = 0
+  # ÉCART article/code : noyau et groupes absents de l'article (Annexe C.1 : « group norm »).
+  kernel_size: 5             # code officiel diffuser/models/temporal.py:20
+  n_groups: 8                # code officiel diffuser/models/helpers.py:51
+
+diffusion:
+  n_diffusion_steps: 20      # Annexe C.6 (N = 20 en locomotion)
+  # §3.1 : le réseau prédit ε. ÉCART article/code : le code officiel prédit τ⁰
+  # (predict_epsilon: False, config/locomotion.py:30). Annexe C.9 : peu d'effet.
+  predict_epsilon: true
+  # ÉCART article/code : l'erreur sur a₀ (l'action exécutée) est pondérée par 10
+  # dans le code (config/locomotion.py:27) ; l'article ne pondère pas (1.0).
+  action_weight: 10.0
+  # Imposer aussi le dernier état (but) : Maze2D uniquement (branche maze2d, GoalDataset).
+  goal_conditioning: false
+  # Ramener τ̂⁰ dans [-1, 1] : seulement avec normalizer: limits (Maze2D, branche maze2d).
+  clip_denoised: false        # code officiel config/locomotion.py:39
+  # ÉCART article/code : l'article dit seulement que les Σⁱ « suivent le schéma cosinus ».
+  # Le code prend la variance a posteriori β̃ (diffusion.py:77-83) ; avec N = 20, elle donne
+  # des trajectoires ~10-25 % moins dispersées que les données (mesuré à l'étape 6).
+  reverse_variance: beta_tilde
+
+training:
+  learning_rate: 4.0e-5      # Annexe C.2 (le code officiel utilise 2e-4, config/locomotion.py:53)
+  batch_size: 32             # Annexe C.2
+  n_train_steps: 500000      # Annexe C.2 (le code officiel utilise 1e6, config/locomotion.py:51)
+  # ÉCART article/code : l'EMA n'est pas décrite dans l'article.
+  ema_decay: 0.995           # code officiel config/locomotion.py:55
+  ema_start_step: 2000       # code officiel diffuser/utils/training.py:45
+  ema_update_every: 10       # code officiel diffuser/utils/training.py:46
+  log_every: 100             # code officiel diffuser/utils/training.py:47 (log_freq)
+  save_every: 20000          # code officiel config/locomotion.py:56 (save_freq)
+
+value:
+  discount: 0.997            # Annexe C.8
+  # ÉCART article/code : pénalité de chute et entraînement de J_φ absents de l'article.
+  termination_penalty: -100.0  # code officiel config/locomotion.py:76
+  learning_rate: 2.0e-4      # code officiel config/locomotion.py:96
+  batch_size: 32             # code officiel config/locomotion.py:95
+  n_train_steps: 200000      # code officiel config/locomotion.py:94
+
+guidance:
+  # Annexe C.7 (0.0001 pour hopper-medium-expert : à surcharger par tâche)
+  scale: 0.1
+  # Algorithme 1 : un pas de gradient, à chaque pas de débruitage.
+  # (ÉCART article/code : le code fait 2 pas et s'arrête pour k < 2, config/locomotion.py:119-121.)
+  n_guide_steps: 1
+  t_stopgrad: 0
+
+planning:
+  mode: receding             # Algorithme 1 (horizon glissant : première action exécutée, puis re-planification)
+  batch_size: 64             # code officiel config/locomotion.py:113 (non précisé par l'article)

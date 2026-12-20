@@ -1,0 +1,11 @@
+[project]
+name = "diffuser-repro"
+version = "0.1.0"
+description = "Réimplémentation de Diffuser (Janner et al., ICML 2022)"
+requires-python = ">=3.10"
+dependencies = ["torch", "numpy", "pyyaml", "pytest"]
+
+[tool.pytest.ini_options]
+# Le dépôt est importable sans installation ; refs/ n'est jamais collecté.
+pythonpath = ["."]
+testpaths = ["tests"]
