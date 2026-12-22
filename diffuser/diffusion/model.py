@@ -181,9 +181,31 @@ class GaussianDiffusion(nn.Module):
             values[:, horizon - 1, : self.observation_dim] = goal  # seules les cases du masque comptent
         return values
 
+    def _initial_plans(self, batch_size: int, horizon: int, x_start, start_step) -> tuple[torch.Tensor, int]:
+        """Point de départ du débruitage et nombre de pas à faire.
+
+        - Sans x_start : τᴺ ~ N(0, I) et N pas (Algorithme 1, ligne 3).
+        - Avec x_start (warm-start, §5.4) : τᴷ ~ q(τᴷ | x_start) et K = start_step pas.
+          Le pas K de l'article correspond à k = K - 1 dans le code.
+        """
+        device = self.schedule.betas.device
+        if x_start is None:
+            if start_step is not None:
+                raise ValueError("start_step exige x_start (plans à re-bruiter)")
+            noise = torch.randn(batch_size, horizon, self.transition_dim, dtype=DTYPE, device=device)
+            return noise, self.schedule.n_steps
+        if start_step is None or not 1 <= start_step <= self.schedule.n_steps:
+            raise ValueError(f"start_step doit être dans [1, {self.schedule.n_steps}], reçu {start_step}")
+        if x_start.shape != (batch_size, horizon, self.transition_dim):
+            raise ValueError(f"x_start de forme {tuple(x_start.shape)}, "
+                             f"attendu {(batch_size, horizon, self.transition_dim)}")
+        # §5.4 : « run a limited number of forward diffusion steps from a previously generated plan ».
+        k = torch.full((batch_size,), start_step - 1, dtype=torch.long, device=device)
+        return self.schedule.q_sample(x_start.to(DTYPE), k), start_step
+
     @torch.no_grad()
     def sample(self, s0: torch.Tensor, horizon: int, batch_size: int = 1, goal=None,
-               return_chain: bool = False, guide=None):
+               return_chain: bool = False, guide=None, x_start=None, start_step=None):
         """Échantillonne des plans (B, H, C) normalisés, avec inpainting de s₀ (et du but).
 
         Args:
@@ -192,17 +214,19 @@ class GaussianDiffusion(nn.Module):
             batch_size: nombre de plans B.
             goal: état but NORMALISÉ (ds,) ou (B, ds), seulement si goal_conditioning ;
                 seules les dimensions goal_dims sont imposées.
-            return_chain: renvoyer aussi la chaîne (B, N+1, H, C), de τᴺ à τ⁰.
+            return_chain: renvoyer aussi la chaîne (B, K+1, H, C), du départ à τ⁰ (K = N sans warm-start).
             guide: ValueGuide optionnel (étape 8) ; None = échantillonnage non guidé.
+            x_start: plans NORMALISÉS (B, H, C) à re-bruiter (warm-start, étape 10) ; None = bruit pur.
+            start_step: K ∈ {1..N}, nombre de pas de débruitage depuis x_start.
         """
         values = self._condition_values(s0, goal, batch_size, horizon)
         device = self.schedule.betas.device
-        # Algorithme 1, ligne 3 : τᴺ ~ N(0, I), puis inpainting (diffusion.py:163-164).
-        x = self.apply_conditioning(torch.randn(batch_size, horizon, self.transition_dim,
-                                                dtype=DTYPE, device=device), values)
+        # Algorithme 1, ligne 3 : τᴺ ~ N(0, I) (ou τᴷ re-bruité), puis inpainting (diffusion.py:163-164).
+        x, n_steps = self._initial_plans(batch_size, horizon, x_start, start_step)
+        x = self.apply_conditioning(x, values)
         chain = [x] if return_chain else None
-        # Algorithme 1, ligne 4 : i = N, ..., 1, soit k = i - 1 = N-1, ..., 0.
-        for k in reversed(range(self.schedule.n_steps)):
+        # Algorithme 1, ligne 4 : i = N, ..., 1, soit k = i - 1 = N-1, ..., 0 (K-1, ..., 0 en warm-start).
+        for k in reversed(range(n_steps)):
             steps = torch.full((batch_size,), k, dtype=torch.long, device=device)
             x = self.p_sample(x, steps, guide)
             x = self.apply_conditioning(x, values)  # Algorithme 1, ligne 10 ; §3.3

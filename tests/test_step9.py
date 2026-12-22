@@ -133,10 +133,11 @@ def test_open_loop_follows_plan_then_replans(monkeypatch):
     assert calls["n"] == 3  # reset : nouveau plan
 
 
-def test_warm_start_not_implemented():
+def test_warm_start_mode_returns_action():
+    # Étape 10 : warm_start est implémenté (détails dans tests/test_step10.py).
     planner, c, normalizer = oracle_planner("warm_start")
-    with pytest.raises(NotImplementedError):
-        planner.plan(raw_state(c, normalizer))
+    action = planner.plan(raw_state(c, normalizer))
+    assert action.shape == (DA,) and action.dtype == np.float32
 
 
 @pytest.mark.parametrize("state", [np.zeros(DS + 1, dtype=np.float32), np.array([np.nan, 0.0], dtype=np.float32)])

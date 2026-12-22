@@ -50,3 +50,8 @@ guidance:
 planning:
   mode: receding            # Algorithme 1
   batch_size: 64            # code officiel config/locomotion.py:113
+  warm_start_steps: 2       # §5.4, Figure 7 : un dixième de N (voir default.yaml)
+  warm_start_source: all    # choix projet, ÉCART article (voir default.yaml)
+  sampler: ddpm             # Algorithme 1 ; ddim = étape 11 (voir default.yaml)
+  n_sampling_steps: 20      # S, pas DDIM ; sans effet avec ddpm
+  eta: 0.0                  # η du DDIM ; sans effet avec ddpm

@@ -53,6 +53,21 @@ class ValueGuide:
             mean = mean + active * self.scale * variance * self.gradient(mean, k)
         return mean.detach()
 
+    def guide_epsilon(self, eps: torch.Tensor, x: torch.Tensor, k: torch.Tensor,
+                      alpha_bar: torch.Tensor) -> torch.Tensor:
+        """ε̂ - α √(1-ᾱ) ∇J(τ, k) : guidage du DDIM (étape 11), pour les pas k ≥ t_stopgrad.
+
+        Retirer du bruit prédit revient à augmenter τ̂⁰ = (τ - √(1-ᾱ) ε̂)/√ᾱ dans la direction
+        de ∇J : on MAXIMISE bien J. Avec η = 0 le DDIM n'a pas de variance Σⁱ, donc la forme
+        μ + α Σⁱ ∇J de l'Algorithme 1 ne guiderait plus rien.
+        """
+        # ÉCART article : guidage absent de Diffuser et de DDIM ; forme de Dhariwal & Nichol
+        # (2021, §4.2), gradient évalué en τⁱ (et non en μ comme l'Algorithme 1). Un seul pas
+        # de gradient : n_guide_steps ne s'applique qu'au DDPM (guide_mean).
+        active = (k >= self.t_stopgrad).to(eps.dtype).reshape(-1, *([1] * (eps.ndim - 1)))
+        eps = eps - active * self.scale * (1 - alpha_bar).sqrt() * self.gradient(x, k)
+        return eps.detach()
+
     @torch.no_grad()
     def values(self, plans: torch.Tensor) -> torch.Tensor:
         """J_φ(τ⁰, k = 0) de chaque plan (B,)."""
@@ -60,14 +75,22 @@ class ValueGuide:
         return self.value_model(plans, k)
 
 
+def sort_plans(guide: ValueGuide, plans: torch.Tensor):
+    """Plans (B, H, C) et valeurs J_φ (B,), triés par valeur décroissante (sort_by_values,
+    refs/diffuser/diffuser/models/diffusion.py:179). Sert au DDPM comme au DDIM."""
+    values = guide.values(plans)
+    order = torch.argsort(values, descending=True)
+    return plans[order], values[order]
+
+
 def guided_sample(diffusion: GaussianDiffusion, guide: ValueGuide, s0: torch.Tensor, horizon: int,
-                  batch_size: int, goal=None):
+                  batch_size: int, goal=None, x_start=None, start_step=None):
     """Plans guidés (B, H, C) et leurs valeurs (B,), triés par valeur décroissante.
 
     Le premier plan est celui dont le retour prédit est le plus élevé ; c'est celui que le
     Planner exécute (refs/diffuser/diffuser/models/diffusion.py:179, sort_by_values).
+    x_start et start_step : warm-start (étape 10), transmis à diffusion.sample.
     """
-    plans = diffusion.sample(s0, horizon=horizon, batch_size=batch_size, goal=goal, guide=guide)
-    values = guide.values(plans)
-    order = torch.argsort(values, descending=True)
-    return plans[order], values[order]
+    plans = diffusion.sample(s0, horizon=horizon, batch_size=batch_size, goal=goal, guide=guide,
+                             x_start=x_start, start_step=start_step)
+    return sort_plans(guide, plans)

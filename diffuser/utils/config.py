@@ -24,6 +24,8 @@ from diffuser.data.normalization import NORMALIZERS
 
 PLANNING_MODES = ("receding", "open_loop", "warm_start")
 REVERSE_VARIANCES = ("beta_tilde", "beta")
+WARM_START_SOURCES = ("all", "best")
+SAMPLERS = ("ddpm", "ddim")
 
 
 @dataclass(frozen=True)
@@ -166,12 +168,28 @@ class PlanningConfig:
 
     mode: str  # "receding", "open_loop" ou "warm_start"
     batch_size: int  # nombre de plans échantillonnés par appel ; le meilleur est exécuté
+    warm_start_steps: int  # K : pas de débruitage d'un plan re-bruité (mode warm_start, §5.4)
+    warm_start_source: str  # "all" : les B plans précédents ; "best" : B copies du meilleur
+    sampler: str  # "ddpm" (Algorithme 1) ou "ddim" (étape 11, Song et al. 2021)
+    n_sampling_steps: int  # S : pas DDIM (1 ≤ S ≤ N) ; sans effet avec ddpm
+    eta: float  # η ∈ [0, 1] du DDIM (0 = déterministe) ; sans effet avec ddpm
 
     def __post_init__(self):
+        if self.sampler not in SAMPLERS:
+            raise ValueError(f"sampler={self.sampler!r} inconnu (attendu : {', '.join(SAMPLERS)})")
+        if self.n_sampling_steps < 1:
+            raise ValueError("planning.n_sampling_steps doit être >= 1")
+        if not 0.0 <= self.eta <= 1.0:
+            raise ValueError("planning.eta doit être dans [0, 1]")
         if self.batch_size <= 0:
             raise ValueError("planning.batch_size doit être > 0")
         if self.mode not in PLANNING_MODES:
             raise ValueError(f"mode={self.mode!r} inconnu (attendu : {', '.join(PLANNING_MODES)})")
+        if self.warm_start_steps < 1:
+            raise ValueError("planning.warm_start_steps doit être >= 1")
+        if self.warm_start_source not in WARM_START_SOURCES:
+            raise ValueError(f"warm_start_source={self.warm_start_source!r} inconnu "
+                             f"(attendu : {', '.join(WARM_START_SOURCES)})")
 
 
 @dataclass(frozen=True)
@@ -192,6 +210,12 @@ class Config:
         # ramener τ̂⁰ dans [-1, 1] serait faux (le code ne le fait qu'en Maze2D, avec limits).
         if self.diffusion.clip_denoised and self.data.normalizer != "limits":
             raise ValueError("clip_denoised: true exige normalizer: limits (données dans [-1, 1])")
+        # On ne peut pas re-bruiter au-delà du niveau maximal N (k = N - 1).
+        if self.planning.warm_start_steps > self.diffusion.n_diffusion_steps:
+            raise ValueError("planning.warm_start_steps doit être <= diffusion.n_diffusion_steps")
+        # DDIM ne visite qu'une sous-suite des N niveaux de bruit (DDIM, §4.2).
+        if self.planning.n_sampling_steps > self.diffusion.n_diffusion_steps:
+            raise ValueError("planning.n_sampling_steps doit être <= diffusion.n_diffusion_steps")
 
 
 def _convert(where: str, value, expected):

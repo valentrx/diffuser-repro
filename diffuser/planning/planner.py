@@ -13,7 +13,12 @@ Algorithme 1 (boucle « while not done ») : à chaque appel en mode receding,
 Modes (planning.mode) :
     receding  : re-planifie à chaque appel (Algorithme 1) ;
     open_loop : planifie une fois puis renvoie a₀, a₁, ... ; re-planifie après H actions ou reset() ;
-    warm_start: étape 10 (option), pas encore implémenté.
+    warm_start: comme receding, mais chaque appel (sauf le 1er et après reset()) part des plans
+                précédents décalés d'un pas et re-bruités au niveau K : K pas au lieu de N (§5.4).
+
+Échantillonneur (planning.sampler), indépendant du mode :
+    ddpm : Algorithme 1 (N pas, ou K en warm-start) ;
+    ddim : Song et al. 2021 (S = n_sampling_steps pas, ou min(S, K) en warm-start), étape 11.
 """
 
 import dataclasses
@@ -23,8 +28,9 @@ import numpy as np
 import torch
 
 from diffuser.data.normalization import DatasetNormalizer
+from diffuser.diffusion.ddim import ddim_sample
 from diffuser.diffusion.model import GaussianDiffusion
-from diffuser.planning.guidance import ValueGuide, guided_sample
+from diffuser.planning.guidance import ValueGuide, sort_plans
 from diffuser.training.checkpoint import load_diffusion, load_value
 from diffuser.utils.device import NP_DTYPE
 
@@ -47,6 +53,11 @@ class Planner:
         self.horizon = cfg.model.horizon
         self.mode = cfg.planning.mode
         self.batch_size = cfg.planning.batch_size
+        self.warm_start_steps = cfg.planning.warm_start_steps
+        self.warm_start_source = cfg.planning.warm_start_source
+        self.sampler = cfg.planning.sampler
+        self.n_sampling_steps = cfg.planning.n_sampling_steps
+        self.eta = cfg.planning.eta
         self.device = diffusion.schedule.betas.device
         self.guide = None if value_model is None else ValueGuide.from_config(value_model, cfg.guidance)
         self.reset()
@@ -79,6 +90,7 @@ class Planner:
         """Début d'épisode : oublie le plan en cours."""
         self._actions = None  # actions brutes du plan en cours (open_loop)
         self._cursor = 0
+        self._prev_plans = None  # plans NORMALISÉS (B, H, C) du dernier appel (warm_start)
         self.last_plan = None  # {"observations" (H, ds), "actions" (H, da), "value"} bruts
         self.last_values = None  # valeurs J_φ des plans du dernier batch (triées)
 
@@ -98,7 +110,8 @@ class Planner:
             action = self._actions[self._cursor]
             self._cursor += 1
             return action
-        raise NotImplementedError("planning.mode = warm_start : étape 10 (option), pas encore implémentée")
+        # warm_start (la config n'accepte pas d'autre mode)
+        return self._make_plan(state, goal, warm=True)[0]
 
     # ------------------------------------------------------------ détails
 
@@ -132,18 +145,49 @@ class Planner:
         normed = self.normalizer.normalize(full[None], "observations")[0]
         return torch.from_numpy(normed).to(self.device)
 
-    def _make_plan(self, state: np.ndarray, goal) -> np.ndarray:
-        """Échantillonne un batch de plans, garde le meilleur ; renvoie ses actions brutes (H, da)."""
+    def _warm_start_plans(self) -> torch.Tensor:
+        """Point de départ du warm-start : plans précédents décalés d'un pas (B, H, C), normalisés.
+
+        L'ancien plan commence à l'état d'il y a un pas : on retire sa 1re ligne et on
+        duplique la dernière pour garder H lignes. s₀ sera ensuite réimposé par inpainting.
+        """
+        # ÉCART article : §5.4 dit seulement « reuse previously generated plans ». Le décalage
+        # d'un pas et la duplication de la dernière ligne sont un choix projet (pas de code officiel).
+        shifted = torch.cat([self._prev_plans[:, 1:], self._prev_plans[:, -1:]], dim=1)
+        if self.warm_start_source == "best":
+            # plans triés par valeur décroissante (étape 8) : le 1er est le plan exécuté
+            shifted = shifted[:1].expand_as(shifted).clone()
+        return shifted
+
+    def _sample(self, s0: torch.Tensor, goal_t, start: dict) -> torch.Tensor:
+        """B plans normalisés (B, H, C), guidés si J_φ est fourni, par l'échantillonneur choisi."""
+        if self.sampler == "ddim":
+            # Étape 11 : S pas DDIM au lieu de N, guidage par le bruit (guide_epsilon).
+            return ddim_sample(self.diffusion, s0, self.horizon, self.batch_size, goal=goal_t,
+                               n_steps=self.n_sampling_steps, eta=self.eta, guide=self.guide, **start)
+        # DDPM, Algorithme 1 (guidage guide_mean dans p_sample).
+        return self.diffusion.sample(s0, horizon=self.horizon, batch_size=self.batch_size,
+                                     goal=goal_t, guide=self.guide, **start)
+
+    def _make_plan(self, state: np.ndarray, goal, warm: bool = False) -> np.ndarray:
+        """Échantillonne un batch de plans, garde le meilleur ; renvoie ses actions brutes (H, da).
+
+        warm=True (mode warm_start) : part des plans précédents s'il y en a (§5.4).
+        """
         s0 = torch.from_numpy(self.normalizer.normalize(state[None], "observations")[0]).to(self.device)
         goal_t = self._normalized_goal(goal)
+        start = {}
+        if warm and self._prev_plans is not None:
+            start = {"x_start": self._warm_start_plans(), "start_step": self.warm_start_steps}
+        plans = self._sample(s0, goal_t, start)
         if self.guide is not None:
             # Algorithme 1, ligne 8 : plans guidés, triés par valeur décroissante (étape 8).
-            plans, values = guided_sample(self.diffusion, self.guide, s0, self.horizon,
-                                          self.batch_size, goal=goal_t)
+            plans, values = sort_plans(self.guide, plans)
             self.last_values = values.cpu().numpy()
         else:
-            plans = self.diffusion.sample(s0, horizon=self.horizon, batch_size=self.batch_size, goal=goal_t)
             self.last_values = None
+        if warm:
+            self._prev_plans = plans  # normalisés, sur le device, triés si guidés
 
         best = plans[0].cpu().numpy()
         ds = self.diffusion.observation_dim

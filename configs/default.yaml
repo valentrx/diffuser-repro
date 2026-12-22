@@ -71,3 +71,15 @@ guidance:
 planning:
   mode: receding             # Algorithme 1 (horizon glissant : première action exécutée, puis re-planification)
   batch_size: 64             # code officiel config/locomotion.py:113 (non précisé par l'article)
+  # Mode warm_start (§5.4) : re-bruiter le plan précédent jusqu'au niveau K, puis K pas de
+  # débruitage. Figure 7 : « one-tenth the number of diffusion steps » -> K = 2 pour N = 20.
+  # (Absent du code officiel.)
+  warm_start_steps: 2
+  # ÉCART article : l'article dit « the previous timestep's plan » sans préciser lequel des
+  # B plans. Choix projet : les B plans précédents (all), pour garder leur diversité ; best = B copies du meilleur.
+  warm_start_source: all
+  # Échantillonneur (étape 11) : ddpm = Algorithme 1 ; ddim = Song et al. 2021, EN PLUS, pour comparer.
+  # ÉCART article : DDIM n'est ni dans l'article ni dans le code officiel ; ddpm reste le défaut.
+  sampler: ddpm
+  n_sampling_steps: 20       # S, pas DDIM (DDIM §4.2) ; sans effet avec ddpm
+  eta: 0.0                   # η du DDIM, éq. (16) : 0 = déterministe, 1 = bruit du DDPM ; sans effet avec ddpm

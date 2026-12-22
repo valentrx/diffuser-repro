@@ -4,7 +4,7 @@
 > poster, sans relire le code.
 >
 > **Références `fichier:ligne`.** Elles renvoient au code tel qu'il est au moment de la rédaction
-> (étapes 0 à 9 terminées, 137 tests passent). Toute modification du code peut les décaler.
+> (étapes 0 à 11 terminées, 185 tests passent). Toute modification du code peut les décaler.
 >
 > **Exemple fil rouge.** Hopper, ds = 11 (état), da = 3 (action), donc C = `transition_dim` = 14 ;
 > H = 32, dim = 32, dim_mults = (1, 2, 4) (`configs/small.yaml`), N = 20, batch B = 32. Les formes
@@ -64,8 +64,12 @@
   - Le contrat entre les deux : `Planner.reset()` et `Planner.plan(state, goal) -> action`, avec des
     valeurs brutes, c'est-à-dire non normalisées, en float32.
 - **État actuel.**
-  - Les étapes 0 à 9 sont terminées et les 137 tests passent.
-  - L'étape 10 (warm-start) n'est pas faite.
+  - Les étapes 0 à 11 sont terminées et les 185 tests passent.
+  - Deux accélérations du planning ont été ajoutées **en plus** de l'Algorithme 1, pour les
+    comparatifs :
+    - le **warm-start** (étape 10, §10.7) réutilise le plan précédent ;
+    - l'échantillonneur **DDIM** (étape 11, §10.8) fait S pas au lieu de N.
+  - Le script `scripts/benchmark_planning.py` compare toutes les variantes.
   - **Aucun entraînement sur de vraies données n'a encore eu lieu.**
 
 ---
@@ -105,6 +109,7 @@ diffuser-repro/
 │   └── small.yaml            version Mac : dim_mults (1,2,4), 20 000 pas d'entraînement
 ├── docs/
 │   ├── diffuser_paper.pdf    l'article
+│   ├── DDIM.pdf              Song et al. 2021 (étape 11)
 │   └── ARCHITECTURE.md       ce document
 ├── diffuser/
 │   ├── utils/
@@ -120,19 +125,21 @@ diffuser-repro/
 │   │   └── value.py          ValueFunction (J_φ) et ValueModel (sa perte)
 │   ├── diffusion/
 │   │   ├── schedule.py       schéma cosinus, constantes, q_sample (processus direct)
-│   │   └── model.py          GaussianDiffusion : perte, μ et Σ, p_sample, sample + inpainting
+│   │   ├── model.py          GaussianDiffusion : perte, μ et Σ, p_sample, sample + inpainting (+ warm-start)
+│   │   └── ddim.py           échantillonneur DDIM (étape 11), en plus du DDPM
 │   ├── training/
 │   │   ├── ema.py            moyenne glissante exponentielle des poids
 │   │   ├── trainer.py        Trainer (diffusion), ValueTrainer (J_φ), sauvegarde des checkpoints
 │   │   └── checkpoint.py     load_diffusion(), load_value() : rechargement avec les poids EMA
 │   └── planning/
-│       ├── guidance.py       ValueGuide (μ ← μ + αΣ∇J), guided_sample (tri par J_φ)
-│       └── planner.py        Planner : reset(), plan(), modes receding / open_loop
+│       ├── guidance.py       ValueGuide (DDPM : μ ← μ + αΣ∇J ; DDIM : ε̂ ← ε̂ − α√(1−ᾱ)∇J), sort_plans
+│       └── planner.py        Planner : reset(), plan(), modes receding / open_loop / warm_start, sampler ddpm / ddim
 ├── envs/__init__.py          réservé aux environnements du binôme (vide)
 ├── scripts/
 │   ├── README.md             une ligne de description
-│   └── train.py              ligne de commande : entraîne la diffusion ou J_φ sur un .npz
-├── tests/test_step0..9.py    137 tests pytest, un fichier par étape
+│   ├── train.py              ligne de commande : entraîne la diffusion ou J_φ sur un .npz
+│   └── benchmark_planning.py compare la latence des variantes de planning (DDPM, warm-start, DDIM)
+├── tests/test_step0..11.py   185 tests pytest, un fichier par étape
 └── refs/diffuser/            code officiel (jannerm/diffuser, commit 7ea4228), lecture seule, ignoré par git
 ```
 
@@ -423,7 +430,7 @@ $$
 - `small` : L = 3, donc H doit être multiple de 4.
 - `default` : L = 4, donc H doit être multiple de 8.
 
-Le contrôle est fait deux fois : à la lecture de la config (`diffuser/utils/config.py:71-77`) et à
+Le contrôle est fait deux fois : à la lecture de la config (`diffuser/utils/config.py:73-79`) et à
 chaque appel du réseau (`unet.py:96-99`). Les deux lèvent `ValueError`.
 
 ---
@@ -572,7 +579,7 @@ $$
   trajectoire (`model.py:142-157`).
 - β̃₁ = 0 : le dernier pas est **déterministe**.
 - `clip_denoised` (`model.py:149-151`) ramène τ̂⁰ dans [−1, 1]. Il n'est autorisé qu'avec le
-  normaliseur `limits` (`config.py:190-194`) : avec `gaussian`, des valeurs normalisées au-delà de
+  normaliseur `limits` (`config.py:208-212`) : avec `gaussian`, des valeurs normalisées au-delà de
   ±1 sont normales.
 - Choix β̃ ou β : l'article dit seulement que les Σⁱ « suivent le schéma cosinus ». β̃ est le choix du
   code officiel, c'est un écart (§12).
@@ -711,22 +718,23 @@ progressivement avec s₀.
   - Il lève `ValueError` si un but est donné à un modèle sans `goal_conditioning`, ou s'il manque
     alors qu'il est requis.
 - **Remplacement** (`apply_conditioning`, `model.py:79-81`) : `torch.where(mask, values, x)`.
-- **Quand.** Une fois **juste après le tirage initial** (`model.py:201-202`), puis **après chaque pas**
-  de débruitage (`model.py:208`).
+- **Quand.** Une fois **juste après le tirage initial** (`model.py:225-226`), puis **après chaque pas**
+  de débruitage (`model.py:232`).
 - **À l'entraînement.** Le même `apply_conditioning` sert aussi à l'entraînement (`model.py:121`).
   Le réseau voit donc toujours s₀ propre.
 
 ### 8.3 Le pseudo-code commenté
 
-`GaussianDiffusion.sample` (`model.py:184-213`), avec `p_sample` (`model.py:159-169`) :
+`GaussianDiffusion.sample` (`model.py:206-237`), avec `p_sample` (`model.py:159-169`) :
 
 ```python
 # s0 : état NORMALISÉ (11,) ; B = 64 plans au planning (32 dans les exemples d'entraînement)
-values = _condition_values(s0, goal, B, H)            # (B, 32, 14)          model.py:198
-x = randn(B, H, C)                                    # τᴺ ~ N(0, I)         Alg. 1 l.3, model.py:201
-x = apply_conditioning(x, values)                     # s₀ imposé dès le départ    model.py:201-202
-for k in [19, 18, ..., 0]:                            # i = N..1, k = i - 1  Alg. 1 l.4, model.py:205
-    steps = full((B,), k)                             # même k pour tout le batch  model.py:206
+values = _condition_values(s0, goal, B, H)            # (B, 32, 14)          model.py:222
+x = randn(B, H, C)                                    # τᴺ ~ N(0, I)         Alg. 1 l.3, model.py:195, 225
+                                                      # (warm-start : x = q_sample(x_start, K-1), §10.7)
+x = apply_conditioning(x, values)                     # s₀ imposé dès le départ    model.py:226
+for k in [19, 18, ..., 0]:                            # i = N..1, k = i - 1  Alg. 1 l.4, model.py:229
+    steps = full((B,), k)                             # même k pour tout le batch  model.py:230
     # --- p_sample ---
     eps   = ε_θ(x, steps)                             # (B, 32, 14)          model.py:148
     x0hat = √(1/ᾱ)·x − √(1/ᾱ − 1)·eps                 # predict_x0           model.py:139-140
@@ -735,16 +743,17 @@ for k in [19, 18, ..., 0]:                            # i = N..1, k = i - 1  Alg
     if guide: mean = mean + α·var·∇J(mean, k)         # Alg. 1 l.8, §9       model.py:165-166
     x = mean + (k > 0)·√var·randn                     # pas de bruit si k=0  model.py:168-169
     # ----------------
-    x = apply_conditioning(x, values)                 # τ^{i-1}_{s0} ← s, Alg. 1 l.10, model.py:208
+    x = apply_conditioning(x, values)                 # τ^{i-1}_{s0} ← s, Alg. 1 l.10, model.py:232
 return x                                              # τ⁰ normalisé, (B, 32, 14)
 ```
 
 - **Sorties.** `sample` renvoie `(B, H, C)`. Avec `return_chain=True`, il renvoie aussi la chaîne
   complète `(B, N+1, H, C)`, de τᴺ à τ⁰. Valeurs mesurées pour B = 64 : `(64, 32, 14)` et
   `(64, 21, 32, 14)`.
-- **Pas de graphe de calcul.** `sample` est décoré `@torch.no_grad()` (`model.py:184`) : aucun graphe
+- **Pas de graphe de calcul.** `sample` est décoré `@torch.no_grad()` (`model.py:206`) : aucun graphe
   n'est construit. Le guidage réactive localement le gradient (§9.3).
-- **Coût.** Un échantillonnage fait **N appels au U-Net** (20 ici), sur un batch de 64 plans.
+- **Coût.** Un échantillonnage fait **N appels au U-Net** (20 ici), sur un batch de 64 plans. En
+  warm-start, il n'en fait que K (§10.7).
 
 ---
 
@@ -776,7 +785,7 @@ linéaire qui sort un scalaire ».
 - **Conséquence de la couche linéaire.** Son entrée a une taille 128·8 qui dépend de H : **H est figé
   à la construction** de J_φ (`value.py:28`, `value.py:54-55`). C'est une différence avec le U-Net.
 - **Contrôle au chargement.** `Planner.from_checkpoints` vérifie que J_φ et la diffusion ont le même H
-  (`planner.py:71-72`).
+  (`planner.py:82-83`).
 - **Différence avec le code officiel.** Celui-ci ajoute après la descente 2 blocs, 2 Down et un MLP qui
   reçoit aussi l'embedding de k. Nous ne l'avons pas fait (`value.py:22-24`, §12).
 
@@ -801,14 +810,14 @@ $$
 
 | ligne | Algorithme 1 (article) | code |
 |---|---|---|
-| 1 | Require μ_θ, J, α, Σⁱ | `Planner.__init__` : diffusion, `ValueGuide(value_model, scale=α, …)` (`planner.py:35-52`) ; Σⁱ dans `DiffusionSchedule` |
+| 1 | Require μ_θ, J, α, Σⁱ | `Planner.__init__` : diffusion, `ValueGuide(value_model, scale=α, …)` (`planner.py:41-63`) ; Σⁱ dans `DiffusionSchedule` |
 | 2 | **while** not done | boucle de l'environnement du binôme, qui appelle `planner.plan(state)` à chaque pas |
-| 3 | observer s ; τᴺ ~ N(0, I) | `planner.py:137` (normalisation de s) ; `model.py:201-202` (tirage + inpainting) |
-| 4 | **for** i = N, …, 1 | `model.py:205` : `for k in reversed(range(N))`, k = i − 1 |
+| 3 | observer s ; τᴺ ~ N(0, I) | `planner.py:177` (normalisation de s) ; `model.py:225-226` (tirage + inpainting) |
+| 4 | **for** i = N, …, 1 | `model.py:229` : `for k in reversed(range(N))`, k = i − 1 |
 | 5-6 | μ ← μ_θ(τⁱ) | `p_mean_variance`, `model.py:142-157`, appelé dans `model.py:164` |
 | 7-8 | τⁱ⁻¹ ~ N(μ + αΣ∇J(μ), Σⁱ) | `model.py:165-166` appelle `ValueGuide.guide_mean` (`guidance.py:48-54`), puis tirage `model.py:168-169` |
-| 9-10 | τⁱ⁻¹_{s₀} ← s | `apply_conditioning`, `model.py:208` |
-| 11 | exécuter la 1re action de τ⁰ | tri des 64 plans (`guidance.py:70-73`), meilleur plan `planner.py:148`, dé-normalisation `planner.py:151`, renvoi de l'action 0 `planner.py:94` |
+| 9-10 | τⁱ⁻¹_{s₀} ← s | `apply_conditioning`, `model.py:232` |
+| 11 | exécuter la 1re action de τ⁰ | tri des 64 plans (`guidance.py:78-83`), meilleur plan `planner.py:192`, dé-normalisation `planner.py:195`, renvoi de l'action 0 `planner.py:106` |
 
 **Détail de la ligne 8** (`guidance.py:41-54`) :
 
@@ -889,15 +898,18 @@ Valeurs réelles de Σⁱ = β̃ᵢ pour N = 20 (mesurées), et pas effectif pou
 
   L'échelle de ∇J dépend aussi de celle de G, qui n'est pas normalisé. **Le bon α pour notre
   implémentation est À VÉRIFIER sur données réelles** (voir §14).
-- **Signe de α.** α ≥ 0 est imposé par la config (`config.py:157-158`). Avec α = 0, le guidage ne
+- **Signe de α.** α ≥ 0 est imposé par la config (`config.py:159-160`). Avec α = 0, le guidage ne
   modifie rien : les plans sont seulement **triés** par J_φ, ce que vérifie `tests/test_step8.py:89`.
 
 ### 9.6 Le tri des plans
 
-`guided_sample` (`guidance.py:63-73`) :
-1. échantillonne B = 64 plans guidés ;
-2. calcule leur note **J_φ(τ⁰, k = 0)** (`values`, `guidance.py:56-60`) ;
-3. les **trie par ordre décroissant** (`guidance.py:72-73`).
+`guided_sample` (`guidance.py:86-96`) fait trois choses :
+1. il échantillonne B = 64 plans guidés ;
+2. il calcule leur note **J_φ(τ⁰, k = 0)** (`values`, `guidance.py:71-75`) ;
+3. il les **trie par ordre décroissant** (`sort_plans`, `guidance.py:78-83`).
+
+Depuis l'étape 11, `sort_plans` est une fonction séparée. Le Planner l'appelle directement, après
+l'échantillonnage par DDPM comme par DDIM.
 
 Le plan 0 est celui de plus grand retour prédit. C'est le `sort_by_values` du code officiel
 (`refs/diffuser/diffuser/models/diffusion.py:179`). Formes : `plans (64, 32, 14)`, `values (64,)`.
@@ -916,35 +928,45 @@ planner = Planner.from_checkpoints("runs/hopper/checkpoint.pt",        # diffusi
                                    "runs/hopper_value/checkpoint.pt")  # J_φ (None => pas de guidage)
 ```
 
-`from_checkpoints` (`planner.py:54-74`) :
+`from_checkpoints` (`planner.py:65-85`) :
 - recharge les poids **EMA** des deux modèles ;
 - vérifie qu'ils ont le même H ;
 - accepte un argument `cfg=` dont les sections `planning` et `guidance` **remplacent** celles du
-  checkpoint (`planner.py:65-66`). On peut ainsi changer α, le mode ou le nombre de plans **sans
+  checkpoint (`planner.py:76-77`). On peut ainsi changer α, le mode ou le nombre de plans **sans
   réentraîner**.
 
 ### 10.2 `plan(state, goal)` : ce qui se passe à chaque appel
 
-1. **Contrôle de l'état** (`_check_state`, `planner.py:105-111`) : conversion en float32, forme
+1. **Contrôle de l'état** (`_check_state`, `planner.py:118-124`) : conversion en float32, forme
    exactement `(11,)`, valeurs finies. Sinon, `ValueError`.
-2. **Normalisation** de s avec les statistiques du checkpoint (`planner.py:137`), et du but
-   éventuel (`_normalized_goal`, `planner.py:113-133`).
-3. **Échantillonnage.** 64 plans, guidés et triés si J_φ est présent (`planner.py:139-143`), non
-   guidés sinon (`planner.py:144-146`).
-4. **Choix du plan.** On garde le plan 0, le meilleur (`planner.py:148`). Il a la forme `(32, 14)`
+2. **Normalisation** de s avec les statistiques du checkpoint (`planner.py:177`), et du but
+   éventuel (`_normalized_goal`, `planner.py:126-146`).
+3. **Échantillonnage** de 64 plans par `_sample` (`planner.py:162-170`, appel `planner.py:182`).
+   - L'échantillonneur est choisi par `planning.sampler` : DDPM (Algorithme 1) ou DDIM (étape 11,
+     §10.8).
+   - Si J_φ est présent, les plans sont guidés pendant le débruitage, puis **triés** par J_φ
+     (`planner.py:183-188`).
+4. **Choix du plan.** On garde le plan 0, le meilleur (`planner.py:192`). Il a la forme `(32, 14)`
    et est normalisé.
-5. **Dé-normalisation** des actions : `(32, 3)` bruts (`planner.py:151`).
-6. **Mémorisation** dans `last_plan` (`planner.py:155-159`).
+5. **Dé-normalisation** des actions : `(32, 3)` bruts (`planner.py:195`).
+6. **Mémorisation** dans `last_plan` (`planner.py:199-203`).
 7. **Renvoi de l'action.** On renvoie une action `(3,)` float32 brute : la ligne 0 en mode
-   `receding`, la ligne courante en mode `open_loop`.
+   `receding` et `warm_start`, la ligne courante en mode `open_loop`.
+
+En mode `warm_start`, deux choses changent :
+- avant l'étape 3, le point de départ est préparé à partir des plans précédents
+  (`planner.py:179-181`) ;
+- après l'étape 3, les 64 plans normalisés sont gardés pour l'appel suivant (`planner.py:189-190`).
+
+Voir §10.7.
 
 ### 10.3 Les modes
 
 | mode | comportement | code |
 |---|---|---|
-| `receding` (défaut, Algorithme 1) | re-planifie **à chaque appel** et renvoie a₀ du nouveau plan | `planner.py:93-94` |
-| `open_loop` | planifie une fois, puis renvoie a₀, a₁, …, a₃₁ aux appels suivants ; re-planifie quand les H actions sont épuisées ou après `reset()` | `planner.py:95-100` |
-| `warm_start` | **non implémenté** (étape 10, option) : `NotImplementedError` | `planner.py:101` |
+| `receding` (défaut, Algorithme 1) | re-planifie **à chaque appel** et renvoie a₀ du nouveau plan | `planner.py:105-106` |
+| `open_loop` | planifie une fois, puis renvoie a₀, a₁, …, a₃₁ aux appels suivants ; re-planifie quand les H actions sont épuisées ou après `reset()` | `planner.py:107-112` |
+| `warm_start` (étape 10, §5.4) | comme `receding`, mais chaque appel part des plans précédents décalés et re-bruités : **K pas** au lieu de N ; plan complet au 1er appel et après `reset()` | `planner.py:113-114`, détails au §10.7 |
 
 **Exemple open_loop.** Le 1er appel calcule un plan de 32 actions et renvoie a₀. Les appels 2 à 32
 renvoient a₁ à a₃₁ **sans recalcul** : l'état passé est contrôlé mais ignoré. Le 33e appel
@@ -952,9 +974,10 @@ re-planifie. C'est vérifié par `tests/test_step9.py:122`.
 
 ### 10.4 `reset()` et `last_plan`
 
-- **`reset()`** (`planner.py:78-83`) oublie le plan en cours. Il remet à zéro `_actions`, `_cursor`,
-  `last_plan` et `last_values`. **Il faut l'appeler au début de chaque épisode**, surtout en
-  `open_loop`.
+- **`reset()`** (`planner.py:89-95`) oublie le plan en cours. Il remet à zéro `_actions`, `_cursor`,
+  `_prev_plans`, `last_plan` et `last_values`. **Il faut l'appeler au début de chaque épisode**,
+  surtout en `open_loop` et en `warm_start`. Sinon, le premier plan d'un nouvel épisode partirait du
+  plan de la fin de l'épisode précédent.
 - **`last_plan`** est un dictionnaire de valeurs **brutes** :
   - `"observations"` : `(32, 11)` ;
   - `"actions"` : `(32, 3)` ;
@@ -968,8 +991,8 @@ re-planifie. C'est vérifié par `tests/test_step9.py:122`.
 
 - **Cas d'usage.** Seulement si le modèle a été entraîné avec `goal_conditioning: true`, en Maze2D.
   Sinon, donner un but lève `ValueError`, et l'oublier quand il est requis lève aussi `ValueError`
-  (`planner.py:115-120`).
-- **Formes acceptées** (`planner.py:121-130`) : `(k,)`, les seules dimensions `goal_dims`, ou
+  (`planner.py:128-133`).
+- **Formes acceptées** (`planner.py:134-143`) : `(k,)`, les seules dimensions `goal_dims`, ou
   `(ds,)`, un état complet dont seules les dimensions `goal_dims` comptent.
 
 ### 10.6 Exemple d'utilisation pour le binôme
@@ -994,7 +1017,279 @@ aléatoires) :
 - **≈ 83 ms** avec guidage ;
 - soit environ **43 s** et **83 s** pour un épisode de 1000 pas en mode `receding`.
 
-Les poids n'influent pas sur le temps de calcul.
+Les poids n'influent pas sur le temps de calcul. Le warm-start réduit fortement ces temps (§10.7).
+
+### 10.7 Le mode `warm_start` (étape 10, §5.4 de l'article)
+
+**L'idée.** En mode `receding`, chaque pas de l'environnement refait un plan complet. Cela coûte
+N = 20 appels au U-Net en partant du bruit pur, alors que le plan du pas précédent était déjà presque
+bon. Le warm-start réutilise ce plan :
+1. on le **décale d'un pas**, car l'environnement a avancé d'un pas ;
+2. on le **re-bruite un peu**, jusqu'au niveau K ;
+3. on ne fait que les **K derniers pas** de débruitage.
+
+Avec K = 2, un plan coûte 2 appels au lieu de 20.
+
+L'article (Figure 7) : « Performance suffers only minimally even when using one-tenth the number of
+diffusion steps, as long as plans are initialized from the previous timestep's plan. »
+
+**Exemple, avec H = 4 pour simplifier.** Au pas t de l'environnement, le plan exécuté est
+[ŝ₀, ŝ₁, ŝ₂, ŝ₃], et l'on joue a₀. Au pas t + 1 :
+
+| étape | contenu des 4 lignes (états) |
+|---|---|
+| plan précédent | ŝ₀, ŝ₁, ŝ₂, ŝ₃ |
+| décalage d'un pas (`planner.py:156`) | ŝ₁, ŝ₂, ŝ₃, **ŝ₃** (dernière ligne dupliquée) |
+| re-bruitage au niveau K (`model.py:203-204`) | √ᾱ_K × (ligne) + √(1 − ᾱ_K) × ε |
+| inpainting (`model.py:226`) | **s observé**, …, …, … |
+| K pas de débruitage, k = K−1, …, 0 (`model.py:229-232`) | nouveau plan |
+
+Le décalage remet chaque ligne « en face » du bon pas de temps. Sans lui, le plan prendrait un pas
+de retard à chaque appel.
+
+**Formule.** On applique le processus direct (§6.2) au plan décalé $\tilde\tau^0_{\text{préc}}$,
+puis le processus inverse habituel, sur K pas seulement :
+
+$$
+\tau^{K} = \sqrt{\bar\alpha_K}\,\tilde\tau^{0}_{\text{préc}} + \sqrt{1-\bar\alpha_K}\;\varepsilon
+\qquad\longrightarrow\qquad
+\tau^{K-1}, \dots, \tau^{0}\ \text{(Algorithme 1, lignes 4 à 10, pour } i = K, \dots, 1)
+$$
+
+Avec K = 2 et N = 20 :
+- $\bar\alpha_2 = 0{,}972$, soit $\tau^2 \approx 0{,}986\,\tilde\tau^0 + 0{,}167\,\varepsilon$ ;
+- le plan précédent est donc à peine perturbé.
+
+Pour un K plus grand, le plan est davantage « oublié » : à K = N, on retrouve presque le départ du
+bruit pur, puisque $\sqrt{\bar\alpha_{20}} = 0{,}0025$.
+
+**Dans le code.**
+- **`GaussianDiffusion.sample(..., x_start=None, start_step=None)`** (`model.py:206-237`).
+  - Sans `x_start`, le comportement est **identique** à l'étape 6 : le test
+    `tests/test_step10.py:112` le compare à une boucle écrite à la main.
+  - Avec `x_start` (plans normalisés, de forme (B, H, C)) et `start_step = K` : `_initial_plans`
+    (`model.py:184-204`) re-bruite avec `q_sample(x_start, k = K − 1)`, puis la boucle ne parcourt
+    que k = K−1, …, 0 (`model.py:229`).
+  - Indices : le pas K de l'article correspond à k = K − 1 dans le code.
+  - Inpainting et guidage sont **inchangés**, car ils sont appliqués dans la même boucle.
+  - Contrôles : K doit être dans [1, N], `x_start` est obligatoire avec `start_step` et inversement,
+    et la forme de `x_start` doit être (B, H, C). Sinon, `ValueError` (`model.py:191-202`).
+- **`guided_sample`** transmet `x_start` et `start_step` (`guidance.py:86-96`).
+- **`Planner`.**
+  - `_prev_plans` garde les B plans **normalisés** du dernier appel (`planner.py:189-190`). Ils sont
+    triés par J_φ s'il y a un guidage.
+  - `_warm_start_plans` les décale (`planner.py:148-160`).
+  - `_make_plan` ne fait un warm-start que s'il existe des plans précédents (`planner.py:179-181`).
+    Au 1er appel et après `reset()`, il fait un plan complet de N pas.
+
+**Les deux réglages** (section `planning`, modifiables sans réentraîner via `from_checkpoints(cfg=...)`) :
+
+| clé | valeur | rôle |
+|---|---|---|
+| `warm_start_steps` | 2 | K ∈ [1, N] ; 2 = « un dixième » de N = 20 (Figure 7) |
+| `warm_start_source` | `all` | `all` : départ = les 64 plans précédents décalés ; `best` : 64 copies du meilleur plan décalé |
+
+**Pourquoi `all` par défaut.**
+- Avec K = 2, le re-bruitage est faible : 64 copies d'un même plan donneraient 64 plans presque
+  identiques. Le tri par J_φ ne servirait alors plus à rien.
+- Garder les 64 plans précédents conserve leur **diversité**.
+- L'article dit « the previous timestep's plan », au singulier, sans trancher : `best` reste
+  disponible pour la comparaison.
+
+**Latence mesurée** (MPS, `small.yaml`, dims Hopper, H = 32, N = 20, 64 plans, poids aléatoires ;
+moyenne sur 30 appels après le 1er) :
+
+| | `receding` (N = 20) | warm K = 1 | warm K = 2 (défaut) | warm K = 5 |
+|---|---|---|---|---|
+| sans guidage | 43,0 ms | 3,1 ms | **5,1 ms** | 11,5 ms |
+| avec guidage | 83,0 ms | 6,2 ms | **10,3 ms** | 22,4 ms |
+
+Le coût est à peu près **proportionnel à K**. Avec K = 2 et le guidage, un épisode de 1000 pas passe
+d'environ 83 s à environ **10 s**. Le 1er appel de chaque épisode coûte toujours N pas.
+
+**Ce qui reste à mesurer.** L'effet du warm-start sur le **score** n'est pas mesuré : il faut un
+modèle entraîné et l'environnement du binôme → **À VÉRIFIER**. Un K trop petit pourrait :
+- trop « figer » le plan, qui ne corrigerait plus ses erreurs ;
+- réduire la diversité des 64 plans.
+
+C'est le compromis qualité/temps de la Figure 7, à reproduire en faisant varier K.
+
+### 10.8 L'échantillonneur DDIM (étape 11), en plus du DDPM
+
+`diffuser/diffusion/ddim.py`. Source : Song, Meng & Ermon, *Denoising Diffusion Implicit Models*, ICLR
+2021 (`docs/DDIM.pdf`). Le DDPM reste l'échantillonneur par défaut (`sampler: ddpm`). DDIM est une
+**option** qui permet de comparer les deux sur le même modèle entraîné.
+
+**L'idée.** Le DDPM fait obligatoirement les N = 20 pas de débruitage. DDIM utilise **le même réseau
+ε_θ, sans réentraînement**, mais ne visite qu'une **sous-suite de S niveaux de bruit**, par exemple
+k = 19, 14, 10, 5, 0 pour S = 5. À chaque pas :
+1. le réseau estime le bruit ε̂, et on en déduit la trajectoire propre τ̂⁰ ;
+2. on « re-bruite » directement τ̂⁰ au niveau **suivant de la liste**, sans passer par les niveaux
+   intermédiaires.
+
+Avec S = 5, un plan coûte 5 appels au réseau au lieu de 20.
+
+Le réglage η dose le hasard :
+- **η = 0 :** aucun bruit ajouté. Le plan est une fonction **déterministe** du bruit initial ;
+- **η = 1 :** autant de bruit que le DDPM.
+
+**Notation, piège n° 1.** Dans l'article DDIM, « α_t » désigne **notre ᾱ** (`alphas_cumprod`) : voir
+leur Annexe C, « we have used the notation αt to represent the variable ᾱt in Ho et al. ». Dans tout ce
+qui suit, on écrit ᾱ.
+
+**Formules** (DDIM, éq. 12 et 16). On note k_c le niveau courant et k_p le suivant de la liste, avec
+$\bar\alpha = 1$ après le dernier pas (DDIM : « we define α0 := 1 ») :
+
+$$
+\hat\tau^0 = \frac{\tau^{k_c} - \sqrt{1-\bar\alpha_c}\;\hat\varepsilon}{\sqrt{\bar\alpha_c}},
+\qquad
+\sigma = \eta\,\sqrt{\frac{1-\bar\alpha_p}{1-\bar\alpha_c}}\,\sqrt{1-\frac{\bar\alpha_c}{\bar\alpha_p}}
+$$
+
+$$
+\tau^{k_p} = \underbrace{\sqrt{\bar\alpha_p}\;\hat\tau^0}_{\text{« predicted } x_0\text{ »}}
++ \underbrace{\sqrt{1-\bar\alpha_p-\sigma^2}\;\hat\varepsilon}_{\text{« direction pointing to } x_t\text{ »}}
++ \sigma z,\qquad z\sim\mathcal N(0, I)
+$$
+
+**Lien avec notre DDPM.** Avec η = 1 et S = N, on a σ² = β̃ et la moyenne vaut exactement
+μ = c₁τ̂⁰ + c₂τⁱ (§6.5). Le DDPM est donc un **cas particulier** de DDIM. Le test
+`tests/test_step11.py:136` vérifie cette égalité à 10⁻⁴ près.
+
+**Le code.**
+
+| fonction | rôle | code |
+|---|---|---|
+| `ddim_timesteps(start_k, S)` | sous-suite décroissante de start_k à 0, toujours incluse ; `(19, 5)` donne `[19, 14, 10, 5, 0]` | `ddim.py:25-37` |
+| `_alpha_bar(k)` | ᾱ[k] de forme (B, 1, 1), qui vaut 1 pour k = −1 | `ddim.py:40-44` |
+| `ddim_mean_std` | un pas : ε̂ (ou ε̂ reconstruit en mode τ⁰), guidage, τ̂⁰, clip, σ, moyenne | `ddim.py:47-67` |
+| `ddim_sample` | la boucle : départ (bruit pur ou warm-start), S pas, inpainting après chaque pas | `ddim.py:70-108` |
+
+Détails de `ddim_sample` :
+- **Départ.** Le point de départ est préparé par `_initial_plans` (`ddim.py:90`), qui est **partagé
+  avec le DDPM**. En warm-start, DDIM fait donc min(S, K) pas parmi les K niveaux (`ddim.py:94`).
+- **Inpainting.** s₀ (et le but) sont réimposés après chaque pas (`ddim.py:102`), exactement comme
+  pour le DDPM.
+- **Pas de hasard à η = 0.** Avec η = 0, aucun bruit n'est tiré (`ddim.py:101`). Le test
+  `tests/test_step11.py:221` le vérifie en remplaçant `randn_like` par des valeurs absurdes : le
+  résultat ne change pas.
+- **Mode τ⁰.** En mode `predict_epsilon: false`, ε̂ est déduit de τ̂⁰ (`ddim.py:55-56`).
+- **`clip_denoised`.** Avec cette option, ε̂ est recalculé à partir de τ̂⁰ une fois coupé
+  (`ddim.py:61-64`). Le pas reste alors identique à celui du DDPM pour η = 1.
+
+**Le guidage par le bruit.** Avec η = 0, σ vaut 0. La forme μ + αΣⁱ∇J de l'Algorithme 1 **ne guiderait
+donc plus rien**. On applique plutôt le guidage au bruit prédit, comme Dhariwal & Nichol (2021, §4.2) :
+
+$$
+\hat\varepsilon \leftarrow \hat\varepsilon - \alpha\,\sqrt{1-\bar\alpha_c}\;\nabla_\tau J_\phi(\tau^{k_c}, k_c)
+$$
+
+- **Signe.** On **retire** du bruit dans la direction de ∇J. Comme $\hat\tau^0 = (\tau - \sqrt{1-\bar\alpha}\,\hat\varepsilon)/\sqrt{\bar\alpha}$,
+  cela **augmente** τ̂⁰ dans la direction de ∇J : on maximise bien J. Le test
+  `tests/test_step11.py:243` le vérifie, et un contre-test avec le signe inversé fait échouer
+  2 tests.
+- **Code.** `ValueGuide.guide_epsilon` (`guidance.py:56-69`) réutilise `gradient()`. Il respecte
+  `t_stopgrad` et fait **un seul** pas de gradient : `n_guide_steps` ne s'applique qu'au DDPM.
+- **Écart.** Ce guidage n'est ni dans l'article de Diffuser ni dans celui de DDIM. Son gradient est
+  évalué en τ, et non en μ. Il est marqué `# ÉCART article` (`guidance.py:64`).
+
+**Piège n° 2 : α n'a pas la même échelle qu'en DDPM.** On calcule de combien la trajectoire bouge,
+pour un gradient ∇J donné, à chaque pas :
+- en DDPM, le déplacement vaut $\alpha\,\Sigma^i\,\nabla J$ ;
+- en DDIM, il vaut $\alpha\big(\sqrt{\bar\alpha_p}\,\tfrac{1-\bar\alpha_c}{\sqrt{\bar\alpha_c}} - \sqrt{1-\bar\alpha_p}\sqrt{1-\bar\alpha_c}\big)\nabla J$
+  (pour η = 0).
+
+Valeurs calculées pour N = 20 :
+
+| | 1er pas (k = 19) | pas suivants | somme sur tous les pas |
+|---|---|---|---|
+| DDPM (coefficient Σⁱ) | 0,99 | de 0,73 à 0 | **4,5** |
+| DDIM S = 20 | **30,6** | de 1,0 à 0,008 | 33,8 |
+| DDIM S = 5 | **153,4** | 0,75 ; 0,45 ; 0,20 ; 0,008 | 154,8 |
+
+D'où vient cette amplification ? Au bruit pur, $\sqrt{\bar\alpha_{19}} \approx 0{,}0025$. Le guidage
+appliqué à ε̂ est alors divisé par ce nombre minuscule quand on calcule τ̂⁰. Avec le **même α = 0,1**,
+le DDIM guidé pousse donc **30 à 150 fois plus fort** au premier pas que le DDPM.
+
+**À VÉRIFIER sur données réelles.** Il faudra sans doute un α beaucoup plus petit en DDIM, par exemple
+0,001, ou ne pas guider le premier pas. Ce second réglage n'existe pas encore : il demanderait une
+modification du code.
+
+**Biais de dispersion avec peu de pas.** Le test `tests/test_step11.py:207` le chiffre **exactement**.
+Il utilise un prédicteur parfait et des données N(0,7 ; 0,5²) :
+- avec un tel prédicteur, chaque pas DDIM est une fonction affine de τ ;
+- la moyenne et la variance de la sortie se calculent donc **exactement** (fonction
+  `theoretical_mean_std` du test) ;
+- la mesure doit coller à ce calcul à 0,005 près.
+
+| écart-type des plans (données : 0,50) | S = 100 | S = 10 |
+|---|---|---|
+| DDIM η = 0 | 0,492 | **0,425** |
+| DDIM η = 0,5 | — | 0,417 |
+| DDIM η = 1 | 0,482 (= DDPM β̃, étape 6) | 0,381 |
+
+Avec peu de pas, DDIM produit des plans **moins dispersés** que les données. Pour le planning, ce
+n'est pas forcément un mal : les plans sont plus « moyens ». Mais les 64 plans sont moins variés, et le
+tri par J_φ a moins de choix. C'est à mesurer.
+
+**Configuration** (section `planning`, modifiable sans réentraîner via `from_checkpoints(cfg=...)`) :
+
+| clé | défaut | rôle |
+|---|---|---|
+| `sampler` | `ddpm` | `ddpm` (Algorithme 1) ou `ddim` |
+| `n_sampling_steps` | 20 | S ∈ [1, N] ; sans effet avec `ddpm` |
+| `eta` | 0.0 | η ∈ [0, 1] ; sans effet avec `ddpm` |
+
+On limite η à [0, 1] : au-delà, la racine $\sqrt{1-\bar\alpha_p-\sigma^2}$ peut devenir imaginaire.
+L'article DDIM n'utilise d'ailleurs que η ≤ 1.
+
+L'échantillonneur et le mode sont **indépendants**. DDIM fonctionne en `receding`, en `open_loop` et
+en `warm_start`. Dans le `Planner`, `_sample` (`planner.py:162-170`) choisit l'échantillonneur, puis
+`sort_plans` trie les plans dans les deux cas.
+
+**Comparatif de latence** (`scripts/benchmark_planning.py`). Mesuré sur MPS avec `small.yaml`, dims
+Hopper, H = 32, N = 20, 64 plans et des poids aléatoires. Chaque valeur est la moyenne de 30 appels
+après le premier.
+
+| variante | appels réseau par plan | avec guidage | sans guidage |
+|---|---|---|---|
+| DDPM receding (référence, Algorithme 1) | 20 | 83,1 ms | 43,1 ms |
+| DDPM warm-start K = 1 | 1 | 6,3 ms | 4,3 ms |
+| DDPM warm-start K = 2 | 2 | 10,3 ms | 5,3 ms |
+| DDPM warm-start K = 5 | 5 | 22,5 ms | 11,5 ms |
+| DDIM S = 10, η = 0 | 10 | 42,8 ms | 22,1 ms |
+| DDIM S = 5, η = 0 | 5 | 22,5 ms | 11,5 ms |
+| DDIM S = 2, η = 0 | 2 | 10,3 ms | 5,2 ms |
+| DDIM S = 5, η = 1 | 5 | 22,5 ms | 11,6 ms |
+| DDIM S = 5 + warm-start K = 2 | 2 | 10,4 ms | 5,2 ms |
+
+Ce qu'on retient : **le temps ne dépend que du nombre d'appels au réseau**. À nombre de pas égal,
+DDIM et warm-start coûtent la même chose. La comparaison intéressante porte donc sur le **score à
+budget égal**, par exemple DDPM warm K = 2 contre DDIM S = 2, ou contre DDIM S = 5 + warm K = 2.
+C'est le comparatif à faire avec l'environnement du binôme → **À VÉRIFIER**.
+
+**Pour le binôme.** Le script crée les planners avec `make_planners(diffusion, normalizer, cfg,
+value_model)` (`scripts/benchmark_planning.py:68`), un par variante de `VARIANTS`
+(`scripts/benchmark_planning.py:38`). Pour comparer les **scores**, il suffit de boucler sur ces
+planners avec l'environnement :
+
+```python
+import sys; sys.path.insert(0, "scripts")
+from benchmark_planning import make_planners
+from diffuser.training.checkpoint import load_diffusion, load_value
+
+loaded = load_diffusion("runs/hopper/checkpoint.pt")
+value = load_value("runs/hopper_value/checkpoint.pt").model
+for name, planner in make_planners(loaded.diffusion, loaded.normalizer, loaded.cfg, value).items():
+    score = run_episodes(env, planner)   # boucle du binôme : reset(), puis plan() / env.step()
+    print(name, score)
+```
+
+```bash
+# latence seule (poids aléatoires, dims Hopper), ou avec les vrais checkpoints :
+conda run -n classic python scripts/benchmark_planning.py --obs-dim 11 --act-dim 3 --csv bench.csv
+conda run -n classic python scripts/benchmark_planning.py --diffusion runs/hopper/checkpoint.pt --value runs/hopper_value/checkpoint.pt
+```
 
 ---
 
@@ -1004,10 +1299,10 @@ Les poids n'influent pas sur le temps de calcul.
 
 **Lecture stricte.**
 - Chaque section du YAML devient une dataclass **figée**, sans valeur par défaut. Une clé manquante,
-  une clé inconnue ou un mauvais type lèvent `ValueError` dès le chargement (`config.py:225-243`).
-- Un `bool` n'est jamais accepté comme nombre (`config.py:212-217`).
+  une clé inconnue ou un mauvais type lèvent `ValueError` dès le chargement (`config.py:249-267`).
+- Un `bool` n'est jamais accepté comme nombre (`config.py:236-241`).
 - **Piège PyYAML :** `4e-5` est lu comme du texte. Il faut écrire `4.0e-5`, et le message d'erreur le
-  rappelle (`config.py:221`).
+  rappelle (`config.py:245`).
 
 **Légende de la colonne « temps ».** ↑ veut dire « plus grand = plus lent » ; « — » veut dire sans
 effet notable.
@@ -1047,11 +1342,16 @@ effet notable.
 | `guidance.t_stopgrad` | 0 | 0 | pas de guidage pour k < t_stopgrad | Algorithme 1 (code : 2) | légèrement ↓ si > 0 |
 | `planning.mode` | receding | receding | receding / open_loop / warm_start | Algorithme 1 | open_loop : un plan pour 32 actions, environ 32× moins cher |
 | `planning.batch_size` | 64 | 64 | nombre de plans par appel | code (`locomotion.py:113`) | ↑ quasi linéaire |
+| `planning.warm_start_steps` | 2 | 2 | K, pas de débruitage en warm-start (1 ≤ K ≤ N) | §5.4, Figure 7 (« one-tenth ») | ↑ **linéaire** : K = 2 donne environ 8× moins que N = 20 |
+| `planning.warm_start_source` | all | all | départ : les 64 plans précédents (`all`) ou 64 copies du meilleur (`best`) | choix projet (ÉCART article) | — |
+| `planning.sampler` | ddpm | ddpm | `ddpm` (Algorithme 1) ou `ddim` (étape 11) | Algorithme 1 / DDIM (Song et al. 2021) | ddim : S appels au lieu de N |
+| `planning.n_sampling_steps` | 20 | 20 | S, nombre de pas DDIM (1 ≤ S ≤ N) ; sans effet avec ddpm | DDIM §4.2 | ↑ **linéaire** |
+| `planning.eta` | 0.0 | 0.0 | η ∈ [0, 1] du DDIM (0 = déterministe) ; sans effet avec ddpm | DDIM éq. (16) | — |
 
 **Contrôles croisés.**
-- H doit être divisible par 2^(L−1) (`config.py:71-77`).
-- `clip_denoised` exige `normalizer: limits` (`config.py:190-194`).
-- `dim` doit être divisible par `n_groups`, et le noyau doit être impair (`config.py:62-66`).
+- H doit être divisible par 2^(L−1) (`config.py:73-79`).
+- `clip_denoised` exige `normalizer: limits` (`config.py:208-212`).
+- `dim` doit être divisible par `n_groups`, et le noyau doit être impair (`config.py:64-68`).
 
 ---
 
@@ -1089,13 +1389,20 @@ Ils ont été obtenus avec `grep -rn "ÉCART" diffuser scripts`.
 | 21 | `diffuser/training/trainer.py:156` | rien sur l'entraînement de J_φ | lr 2e-4, batch 32, 200k pas | code (`locomotion.py:94-96`) |
 | 22 | `diffuser/training/ema.py:3` | pas d'EMA | EMA 0,995, tous les 10 pas, dès le pas 2000 | code (`training.py:17-33`, `89-96`) |
 | 23 | `diffuser/planning/guidance.py:20` | Algorithme 1 : gradient **en μ**, ajouté à μ | **on suit l'article** ; options `n_guide_steps` et `t_stopgrad` du code | le code évalue le gradient en τⁱ et modifie τⁱ avant μ, avec 2 pas et t_stopgrad 2 |
-| 24 | `diffuser/planning/planner.py:152` | exécuter la 1re action | on renvoie les **actions** du plan ; `last_plan` expose les états | en Maze2D, le code suit les **états** avec un contrôleur propre à l'environnement |
+| 24 | `diffuser/planning/planner.py:196` | exécuter la 1re action | on renvoie les **actions** du plan ; `last_plan` expose les états | en Maze2D, le code suit les **états** avec un contrôleur propre à l'environnement |
+| 25 | `diffuser/planning/planner.py:154` | **ÉCART article** (étape 10) : « reuse previously generated plans », sans autre détail | on décale les plans d'un pas (la dernière ligne est dupliquée) avant de les re-bruiter | sans décalage, chaque ligne du plan serait en retard d'un pas ; le code officiel n'a pas de warm-start |
+| 26 | `diffuser/diffusion/ddim.py:29` | **ÉCART article** (étape 11) : DDIM n'est ni dans l'article ni dans le code officiel ; sélection « linéaire » τᵢ = ⌊c·i⌋ (DDIM, Annexe D.2) | sous-suite = arrondi d'un linspace de N−1 à 0 | garantit de partir du bruit pur (k = N−1) et de finir à k = 0 |
+| 27 | `diffuser/planning/guidance.py:64` | **ÉCART article** (étape 11) : l'Algorithme 1 guide μ (μ + αΣ∇J) | DDIM : ε̂ ← ε̂ − α√(1−ᾱ)∇J(τ), gradient en τ (Dhariwal & Nichol 2021, §4.2) ; un seul pas de gradient | avec η = 0, Σ = 0 et le guidage de l'Algorithme 1 serait nul ; α n'a pas la même échelle (§10.8) |
 
 ### 12.2 Les `ÉCART` des YAML
 
 Ils documentent les **valeurs** correspondantes : `configs/default.yaml` lignes 11, 13, 20, 23, 29, 32,
-39, 48, 57, 67 ; `configs/small.yaml` lignes 22, 23, 26, 40. Les deux qui ne doublent pas un écart du
-tableau 12.1 :
+39, 48, 57, 67, 78, 82 ; `configs/small.yaml` lignes 22, 23, 26, 40, 54. La ligne 82 (`sampler: ddpm`)
+rappelle que DDIM est un ajout du projet, et que le DDPM reste le défaut. Les trois qui ne doublent pas un
+écart du tableau 12.1 :
+- **`warm_start_source: all`** (`default.yaml:78-80`, étape 10). L'article dit « the previous
+  timestep's plan » sans préciser lequel des 64 plans. On part des 64 plans précédents pour garder leur
+  diversité (§10.7).
 - **`predict_epsilon: true`** (`default.yaml:29-31`). L'article prédit ε, le code officiel prédit τ⁰.
   On suit l'article, et l'Annexe C.9 dit que cela change peu.
 - **`use_padding: false`** (`default.yaml:13-16`). Le code officiel complète les fenêtres par des
@@ -1119,7 +1426,7 @@ Ce ne sont pas des écarts à l'article, mais il vaut mieux les connaître pour 
 
 ## 13. Les tests
 
-137 tests, lancés avec `conda run -n classic python -m pytest`. Ils tournent sur le device
+185 tests, lancés avec `conda run -n classic python -m pytest`. Ils tournent sur le device
 automatique, donc MPS sur le Mac. Ils n'utilisent que des **données synthétiques**.
 
 ### `tests/test_step0.py` : device, graine, config (11 tests)
@@ -1298,15 +1605,83 @@ Ces tests utilisent un **oracle** dont le plan est connu à l'avance (`PointOrac
   - `receding` : un échantillonnage par appel (l.114).
   - `open_loop` : un plan pour H actions, puis re-planification, et nouveau plan après `reset()`
     (l.122).
-  - `warm_start` lève `NotImplementedError` (l.136).
+  - `warm_start` renvoie une action (l.136). Jusqu'à l'étape 9, ce test vérifiait que le mode levait
+    `NotImplementedError` ; il a été remplacé à l'étape 10.
 - **Contrôle des entrées.**
-  - État de mauvaise forme ou contenant un NaN refusé (l.143).
-  - But imposé à H − 1, sous les formes (k,) et (ds,) (l.158).
-  - Erreurs sur le but (l.165).
-- **Guidage.** Avec J_φ, le plan exécuté est le premier du tri (l.189).
-- **Bout en bout.** `test_from_checkpoints_end_to_end` (l.217) : on entraîne quelques pas les deux
+  - État de mauvaise forme ou contenant un NaN refusé (l.144).
+  - But imposé à H − 1, sous les formes (k,) et (ds,) (l.159).
+  - Erreurs sur le but (l.166).
+- **Guidage.** Avec J_φ, le plan exécuté est le premier du tri (l.190).
+- **Bout en bout.** `test_from_checkpoints_end_to_end` (l.218) : on entraîne quelques pas les deux
   modèles, on les sauvegarde, on les recharge et on planifie.
-- **Config.** Champs des YAML (l.239).
+- **Config.** Champs des YAML (l.240).
+
+### `tests/test_step10.py` : warm-start (18 tests)
+
+Ces tests comptent les appels au réseau grâce à une enveloppe `Counting` (l.35).
+
+- **Échantillonnage.**
+  - `test_sample_with_start_does_only_k_steps` (l.98) : N appels depuis le bruit pur, **K appels**
+    depuis `x_start`, avec s₀ toujours imposé. C'est tout le gain du warm-start.
+  - `test_sample_without_start_is_unchanged` (l.112) : sans `x_start`, `sample()` donne exactement la
+    même chose qu'une boucle de l'étape 6 écrite à la main. C'est la non-régression.
+  - `test_warm_start_from_wrong_plan_recovers_oracle_point` (l.129) : avec un prédicteur exact, on
+    retrouve la bonne trajectoire même en partant d'un mauvais plan. Le warm-start ne « bloque » pas
+    le débruitage.
+  - `test_sample_start_arguments_are_checked` (l.146) : refus de K hors de [1, N], de `x_start` sans
+    K et inversement, et d'un mauvais batch.
+- **Planner.**
+  - `test_planner_full_plan_then_warm_then_full_after_reset` (l.158) : N pas au 1er appel, K pas
+    ensuite, et de nouveau N après `reset()`.
+  - `test_start_is_previous_plans_shifted_by_one_step` (l.185), pour `all` et `best` : le point de
+    départ est bien l'ancien plan **décalé d'un pas**. C'est le piège du décalage, et un contre-test
+    sans décalage fait échouer 2 tests.
+  - `test_planner_warm_start_with_oracle_returns_unnormalized_action` (l.199) : au 2e appel, l'action
+    brute est exacte.
+  - `test_receding_mode_keeps_no_previous_plan` (l.211) : les autres modes ne sont pas affectés.
+- **Config.**
+  - Refus de K = 0, de K > N et d'une source inconnue (l.232).
+  - Champs des YAML (l.240).
+
+### `tests/test_step11.py` : DDIM (30 tests)
+
+Ces tests réutilisent l'enveloppe `Counting` (l.43) et des oracles exacts.
+
+- **Sous-suite de pas.**
+  - `test_timesteps_example_and_bounds` (l.120) : `[19, 14, 10, 5, 0]` pour S = 5, tous les pas
+    pour S = N, et `[1, 0]` en warm-start avec K = 2.
+  - `test_timesteps_invalid` (l.128) : refus de S < 1, de S > N, et de S > K.
+- **Formules.**
+  - `test_eta1_all_steps_equals_ddpm_mean_and_variance` (l.136) : avec η = 1 et S = N, on retrouve
+    **exactement** μ et β̃ du DDPM. C'est le garde-fou de toutes les formules, et un contre-test avec
+    η ignoré le fait échouer.
+  - `test_guide_epsilon_formula_and_stopgrad` (l.148) : ε̂ − α√(1−ᾱ)w avec J linéaire, et
+    `t_stopgrad` respecté.
+- **Échantillonnage.**
+  - `test_network_called_once_per_step` (l.165) : S appels au réseau, et min(S, K) en warm-start.
+  - `test_oracle_on_point_data_returns_the_point` (l.178), pour η = 0 et η = 1.
+  - `test_oracle_on_gaussian_data_matches_exact_statistics` (l.207) : 5 combinaisons de (η, S).
+    Moyenne et écart-type sont comparés au **calcul exact** (§10.8).
+    - Ce test a d'abord été écrit avec des bornes estimées à la main, qui se sont révélées fausses
+      pour S = 10 : on a mesuré 0,425 alors que j'attendais 0,47 à 0,53.
+    - Le calcul exact donne 0,4247, et la mesure 0,4249. Ce n'était donc pas un bug, mais le biais
+      réel de DDIM avec peu de pas.
+    - Les bornes ont été remplacées par ce calcul.
+  - `test_eta0_uses_no_noise_after_the_start` (l.221) : avec η = 0, DDIM est bien déterministe.
+  - `test_inpainting_holds_at_every_step` (l.232) : s₀ et le but sont exacts à chaque pas de la
+    chaîne.
+- **Guidage.**
+  - `test_guidance_moves_plans_toward_higher_value` (l.243) : **le piège du signe**. Un contre-test
+    avec le signe inversé fait échouer 2 tests.
+  - `test_zero_scale_changes_nothing` (l.256) : avec α = 0, le guidage ne change rien.
+- **Mode τ⁰.** `test_predict_x0_mode_and_clip` (l.267) : mode τ⁰ et `clip_denoised`.
+- **Planner.**
+  - Action brute, avec S appels au réseau (l.283).
+  - DDIM guidé, avec des plans triés, et DDIM + warm-start avec min(S, K) appels (l.291).
+  - `sampler: ddpm` toujours en N pas (l.305) : c'est la non-régression.
+- **Script.** `test_benchmark_script_runs` (l.312) : le script de comparatif tourne et écrit son CSV.
+- **Config.** Refus d'un sampler inconnu, de S hors de [1, N] et de η hors de [0, 1] (l.336), et
+  champs des YAML (l.344).
 
 ---
 
@@ -1317,10 +1692,10 @@ Ces tests utilisent un **oracle** dont le plan est connu à l'avance (`PointOrac
 | piège (CLAUDE.md) | protection dans le code | test |
 |---|---|---|
 | indices i ∈ 1..N contre k ∈ 0..N−1 | commentaires partout, `alphas_cumprod_prev[0] = 1` | `test_step4.py:85` |
-| signe du guidage + α Σ ∇J | `guidance.py:53` | `test_step8.py:75` + contre-test |
-| normaliser, puis dé-normaliser l'action | `planner.py:137`, `planner.py:151` | `test_step9.py:92` |
+| signe du guidage + α Σ ∇J | `guidance.py:53` (DDPM), `guidance.py:68` (DDIM) | `test_step8.py:75`, `test_step11.py:243` + contre-tests |
+| normaliser, puis dé-normaliser l'action | `planner.py:177`, `planner.py:195` | `test_step9.py:92` |
 | fenêtre à cheval sur deux épisodes | `sequence.py:89` | `test_step1.py:172` |
-| H divisible par 2^(L−1) | `config.py:71-77`, `unet.py:96-99` | `test_step0.py:79`, `test_step3.py:59` |
+| H divisible par 2^(L−1) | `config.py:73-79`, `unet.py:96-99` | `test_step0.py:79`, `test_step3.py:59` |
 | planifier avec les poids EMA | `checkpoint.py:56`, `checkpoint.py:71` | `test_step6.py:205` |
 | float32 partout | `device.py:19-20`, `load_npz` refuse float64 | `test_step1.py:81` |
 
@@ -1342,6 +1717,23 @@ Ces tests utilisent un **oracle** dont le plan est connu à l'avance (`PointOrac
 - **Configuration `default`.** La durée de `default.yaml` sur le Mac n'a pas été mesurée.
 - **Reproductibilité.** Elle n'est testée que sur CPU (`test_step5.py:171`). Sur MPS, deux exécutions
   peuvent différer légèrement.
+- **Warm-start.**
+  - Son effet sur le score n'est pas mesuré (§10.7) → **À VÉRIFIER**, en faisant varier K et
+    `warm_start_source`.
+  - Seule la latence est connue : environ 10 ms par appel avec K = 2 et le guidage, contre 83 ms en
+    `receding`.
+- **DDIM.**
+  - Son effet sur le score n'est pas mesuré → **À VÉRIFIER**, avec `scripts/benchmark_planning.py`
+    et l'environnement du binôme.
+  - **α du DDIM guidé.** Avec le même α, le guidage pousse 30 à 150 fois plus fort au premier pas
+    qu'en DDPM (§10.8). Il faudra sans doute un α beaucoup plus petit, ou ne pas guider le premier pas
+    (option à ajouter) → **À VÉRIFIER**.
+  - **Diversité.** Avec peu de pas, les plans DDIM sont moins dispersés, par exemple 0,425 au lieu de
+    0,5 sur l'oracle avec S = 10. L'effet sur la diversité des 64 plans et sur le tri par J_φ est à
+    mesurer.
+  - **Formule de guidage.** Elle vient de Dhariwal & Nichol 2021. Cet article n'est pas dans `docs/`,
+    et je n'ai pas pu revérifier la formule dans le texte → **À VÉRIFIER** si on veut la citer
+    précisément.
 - **Reprise d'entraînement.** `--resume` recharge les poids, l'EMA, l'optimiseur et le pas
   (`trainer.py:134-144`), mais **pas** l'état des générateurs aléatoires ni la position dans le
   DataLoader. La reprise n'est donc pas identique à un entraînement sans interruption. C'est sans
@@ -1349,8 +1741,6 @@ Ces tests utilisent un **oracle** dont le plan est connu à l'avance (`PointOrac
 
 ### 14.3 Ce qui n'est pas fait
 
-- **Warm-start** (étape 10, option, §5.4 de l'article) : le mode existe dans la config mais lève
-  `NotImplementedError`.
 - **Contrôleur Maze2D.** Le code officiel suit les **états** planifiés avec un contrôleur propre à
   l'environnement. Nous renvoyons les actions, et `last_plan["observations"]` permet au binôme
   d'écrire ce contrôleur si besoin.
@@ -1417,7 +1807,10 @@ Elles sont rangées par ordre de facilité.
 | **Normalisation** | mise à l'échelle par dimension avant l'entraînement ; la dé-normalisation est l'inverse, appliquée à l'action renvoyée |
 | **Receding horizon** | re-planifier à chaque pas et n'exécuter que la 1re action du plan |
 | **Open loop** | exécuter les H actions d'un plan sans re-planifier |
-| **Warm start** | réutiliser le plan précédent, partiellement re-bruité, comme point de départ (§5.4 ; non implémenté) |
+| **Warm start** | réutiliser les plans précédents, décalés d'un pas et re-bruités au niveau K, comme point de départ : K pas de débruitage au lieu de N (§5.4 ; §10.7) |
+| **DDPM** | échantillonneur de l'Algorithme 1 : N pas de débruitage, chacun aléatoire (Ho et al. 2020) |
+| **DDIM** | échantillonneur qui ne visite que S niveaux de bruit parmi N, avec le même réseau ; déterministe si η = 0 (Song et al. 2021 ; §10.8) |
+| **η (eta)** | dose de hasard du DDIM : 0 = déterministe, 1 = autant de bruit que le DDPM |
 | **Skip connection** | sortie d'un niveau de la descente, concaténée au niveau de même résolution dans la montée |
 | **GroupNorm** | normalisation par groupes de canaux, calculée exemple par exemple (indépendante du batch) |
 | **Mish** | activation x · tanh(softplus(x)) |

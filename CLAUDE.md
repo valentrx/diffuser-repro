@@ -62,4 +62,5 @@ Commit de référence : `7ea422860cc0106e5ca5949d980f04b799d5462c` (branche `mai
 - [x] 7 Modèle de retour J_φ
 - [x] 8 Guidage (Algorithme 1)
 - [x] 9 Planner horizon glissant
-- [ ] 10 Warm-start (option)
+- [x] 10 Warm-start (option)
+- [x] 11 Échantillonneur DDIM (en plus du DDPM, pour comparatifs)
